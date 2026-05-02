@@ -1,0 +1,5 @@
+# 依赖库
+node_modules/
+# 编译输出
+dist/
+build/
