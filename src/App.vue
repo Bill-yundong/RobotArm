@@ -12,6 +12,17 @@
       <div class="viewer-panel">
         <canvas ref="canvasRef" class="canvas"></canvas>
         <div class="control-panel">
+          <div class="control-header">
+            <div class="trajectory-status">
+              <span v-if="isTeaching" class="teaching-indicator">
+                正在示教...
+                <span class="point-count">({{ trajectory.points.length }}/{{ MAX_TEACHING_POINTS }})</span>
+              </span>
+              <span v-else-if="trajectory.points.length > 0" class="trajectory-info">
+                当前轨迹: {{ trajectory.points.length }} 个点
+              </span>
+            </div>
+          </div>
           <div class="joint-controls">
             <div v-for="(joint, i) in jointStates" :key="i" class="joint-control">
               <label>关节 {{ i + 1 }}:</label>
@@ -26,15 +37,18 @@
           </div>
           
           <div class="action-buttons">
-            <button @click="startTeaching">开始示教</button>
-            <button @click="stopTeaching" :disabled="!isTeaching">停止示教</button>
+            <button @click="startTeaching" :disabled="isOptimizing">开始示教</button>
+            <button @click="stopTeaching" :disabled="!isTeaching || isOptimizing">停止示教</button>
             <button @click="startOptimization" :disabled="isOptimizing || trajectory.points.length < 2">
               {{ isOptimizing ? '优化中...' : '优化轨迹' }}
             </button>
-            <button @click="saveTrajectory" :disabled="trajectory.points.length < 2">
+            <button @click="cancelOptimization" v-if="isOptimizing">
+              取消优化
+            </button>
+            <button @click="saveTrajectory" :disabled="isOptimizing || trajectory.points.length < 2">
               保存轨迹
             </button>
-            <button @click="playTrajectory" :disabled="trajectory.points.length < 2">
+            <button @click="playTrajectory" :disabled="isOptimizing || trajectory.points.length < 2">
               播放轨迹
             </button>
           </div>
@@ -123,11 +137,14 @@ let ikSolver: InverseKinematics
 let renderer: TorqueHeatmapRenderer
 let energyTracker: KineticEnergyTracker
 let storage: TrajectoryStorage
+let resizeObserver: ResizeObserver | null = null
+let currentWorker: Worker | null = null
 
 const isTeaching = ref(false)
 const isOptimizing = ref(false)
 const optimizationProgress = ref(0)
 const optimizationIteration = ref(0)
+const MAX_TEACHING_POINTS = 100
 const trajectory = ref<Trajectory>({
   id: '',
   name: '新轨迹',
@@ -161,11 +178,30 @@ function updateRobot() {
   jointStates.value = updatedJoints
   renderer.render(jointStates.value)
   
-  if (isTeaching.value) {
+  if (isTeaching.value && trajectory.value.points.length < MAX_TEACHING_POINTS) {
     const pose = ikSolver.forwardKinematics(jointStates.value)
     const point = energyTracker.addPoint(Date.now(), pose, [...jointStates.value])
     trajectory.value.points.push(point)
   }
+}
+
+function resizeCanvas() {
+  const canvas = canvasRef.value
+  if (!canvas || !renderer) return
+  
+  const container = canvas.parentElement
+  if (!container) return
+  
+  const rect = container.getBoundingClientRect()
+  const dpr = window.devicePixelRatio || 1
+  
+  canvas.width = rect.width * dpr
+  canvas.height = rect.height * dpr
+  canvas.style.width = rect.width + 'px'
+  canvas.style.height = rect.height + 'px'
+  
+  renderer.resize(canvas.width, canvas.height)
+  renderer.render(jointStates.value)
 }
 
 function getTorqueColor(torque: number, jointIndex: number): string {
@@ -208,27 +244,61 @@ async function startOptimization() {
   optimizationProgress.value = 0
   optimizationIteration.value = 0
   
-  const TrajectoryOptimizerWorker = new Worker(new URL('./workers/trajectoryOptimizer.worker.ts', import.meta.url), {
-    type: 'module'
-  })
-  
-  TrajectoryOptimizerWorker.onmessage = (e: any) => {
-    if (e.data.type === 'progress') {
-      optimizationIteration.value = e.data.iteration
-      optimizationProgress.value = (e.data.iteration / 500) * 100
-    } else if (e.data.type === 'result') {
-      trajectory.value = e.data.result.trajectory
-      isOptimizing.value = false
-      TrajectoryOptimizerWorker.terminate()
-    }
+  // 如果有旧的 Worker，先终止它
+  if (currentWorker) {
+    currentWorker.terminate()
   }
   
-  TrajectoryOptimizerWorker.postMessage({
-    type: 'optimize',
-    initialTrajectory: trajectory.value,
-    objectives: optimizationObjectives.value,
-    config: robotConfig
-  })
+  try {
+    currentWorker = new Worker(new URL('./workers/trajectoryOptimizer.worker.ts', import.meta.url), {
+      type: 'module'
+    })
+    
+    currentWorker.onerror = (error) => {
+      console.error('Worker error:', error)
+      isOptimizing.value = false
+      if (currentWorker) {
+        currentWorker.terminate()
+        currentWorker = null
+      }
+    }
+    
+    currentWorker.onmessage = (e: any) => {
+      if (e.data.type === 'progress') {
+        optimizationIteration.value = e.data.iteration
+        optimizationProgress.value = (e.data.iteration / 200) * 100
+      } else if (e.data.type === 'result') {
+        trajectory.value = e.data.result.trajectory
+        isOptimizing.value = false
+        if (currentWorker) {
+          currentWorker.terminate()
+          currentWorker = null
+        }
+      }
+    }
+    
+    currentWorker.postMessage({
+      type: 'optimize',
+      initialTrajectory: trajectory.value,
+      objectives: optimizationObjectives.value,
+      config: robotConfig
+    })
+  } catch (error) {
+    console.error('Failed to start optimization:', error)
+    isOptimizing.value = false
+    if (currentWorker) {
+      currentWorker.terminate()
+      currentWorker = null
+    }
+  }
+}
+
+function cancelOptimization() {
+  isOptimizing.value = false
+  if (currentWorker) {
+    currentWorker.terminate()
+    currentWorker = null
+  }
 }
 
 async function saveTrajectory() {
@@ -292,19 +362,32 @@ onMounted(async () => {
   
   const canvas = canvasRef.value
   if (canvas) {
-    canvas.width = 800
-    canvas.height = 600
     renderer = new TorqueHeatmapRenderer(canvas, robotConfig)
     renderer.render(jointStates.value)
+    
+    // 设置 ResizeObserver
+    resizeObserver = new ResizeObserver(() => {
+      resizeCanvas()
+    })
+    resizeObserver.observe(canvas.parentElement!)
+    
+    // 初始调整尺寸
+    setTimeout(resizeCanvas, 100)
   }
   
   await loadSavedTrajectories()
   animate()
+  
+  // 监听窗口大小变化
+  window.addEventListener('resize', resizeCanvas)
 })
 
 onUnmounted(() => {
   if (animationId) cancelAnimationFrame(animationId)
   if (teachingInterval) clearInterval(teachingInterval)
+  if (resizeObserver) resizeObserver.disconnect()
+  if (currentWorker) currentWorker.terminate()
+  window.removeEventListener('resize', resizeCanvas)
 })
 </script>
 
@@ -367,6 +450,37 @@ onUnmounted(() => {
   padding: 1.5rem;
   background: #f8f9fa;
   border-top: 1px solid #e0e0e0;
+}
+
+.control-header {
+  margin-bottom: 1rem;
+}
+
+.trajectory-status {
+  padding: 0.5rem 1rem;
+  background: white;
+  border-radius: 8px;
+  font-size: 0.9rem;
+}
+
+.teaching-indicator {
+  color: #667eea;
+  font-weight: 600;
+  animation: pulse 1.5s ease-in-out infinite;
+}
+
+.teaching-indicator .point-count {
+  color: #888;
+  font-weight: 400;
+}
+
+.trajectory-info {
+  color: #555;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.6; }
 }
 
 .joint-controls {

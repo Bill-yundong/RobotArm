@@ -126,10 +126,17 @@ function optimizeTrajectory(
   let bestValues = { ...currentValues }
   let bestScore = computeWeightedSum(bestValues, objectives)
 
-  const maxIterations = 500
+  const maxIterations = 200
   let iterations = 0
   let temperature = 1.0
-  const coolingRate = 0.99
+  const coolingRate = 0.97
+
+  // 立即发送初始进度
+  self.postMessage({
+    type: 'progress',
+    iteration: 0,
+    objectives: currentValues
+  } as ProgressMessage)
 
   while (iterations < maxIterations && temperature > 0.01) {
     iterations++
@@ -152,7 +159,8 @@ function optimizeTrajectory(
 
     temperature *= coolingRate
 
-    if (iterations % 50 === 0) {
+    // 更频繁地发送进度消息
+    if (iterations % 10 === 0) {
       self.postMessage({
         type: 'progress',
         iteration: iterations,

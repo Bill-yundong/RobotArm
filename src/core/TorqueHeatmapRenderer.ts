@@ -183,8 +183,7 @@ export class TorqueHeatmapRenderer {
   }
 
   resize(width: number, height: number) {
-    this.gl.canvas.width = width
-    this.gl.canvas.height = height
-    this.setupViewport()
+    // 只更新 viewport，保持内部渲染尺寸合理
+    this.gl.viewport(0, 0, width, height)
   }
 }
